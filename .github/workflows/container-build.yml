@@ -1,0 +1,106 @@
+name: Build & Push pgpartman Image
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force rebuild even if upstream versions have not changed"
+        required: false
+        type: boolean
+        default: false
+
+env:
+  POSTGRESQL_VERSION: "18"
+  DEBIAN_CODENAME: "trixie"
+  DOCKER_IMAGE_NAME: "sum1re/pgpartman"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Get PostgreSQL & pg_partman tags
+        id: meta
+        run: python3 get_tags.py
+
+      - name: Fetch Old State
+        id: check_state
+        run: |
+          git fetch origin version-state:version-state || echo "Branch version-state not found"
+
+          if git show version-state:digest.txt > /dev/null 2>&1; then
+            OLD_DIGEST=$(git show version-state:digest.txt | tr -d '\n')
+          else
+            OLD_DIGEST="none"
+          fi
+
+          echo "Old State: $OLD_DIGEST"
+          echo "New State: ${{ steps.meta.outputs.current_digest }}"
+
+          if [ "$OLD_DIGEST" != "${{ steps.meta.outputs.current_digest }}" ] || [ "${{ inputs.force }}" = "true" ]; then
+            echo "update_needed=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::New version or forced rebuild detected!"
+          else
+            echo "update_needed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No changes detected."
+          fi
+
+      - name: Login to Docker Hub
+        if: steps.check_state.outputs.update_needed == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: sum1re
+          password: ${{ secrets.DOCKER_TOKEN }}
+
+      - name: Set up Docker Buildx
+        if: steps.check_state.outputs.update_needed == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and Push Docker Hub
+        if: steps.check_state.outputs.update_needed == 'true'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            POSTGRESQL_VERSION=${{ steps.meta.outputs.postgresql_version }}
+          tags: ${{ steps.meta.outputs.formatted_tags }}
+
+      - name: Update State File
+        if: steps.check_state.outputs.update_needed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          if git show-ref --verify --quiet refs/heads/version-state; then
+            git checkout version-state
+          else
+            git checkout --orphan version-state
+            git rm -rf . || true
+          fi
+
+          printf "%s\n" "${{ steps.meta.outputs.current_digest }}" > digest.txt
+          git add digest.txt
+          if ! git diff --cached --quiet; then
+            git commit -m "Update state (PG: ${{ steps.meta.outputs.pg_minor_version }}, pg_partman: ${{ steps.meta.outputs.partman_version }})"
+            git push origin version-state
+          else
+            echo "::notice::State unchanged, skipping commit."
+          fi
